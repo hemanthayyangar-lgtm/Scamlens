@@ -7,13 +7,21 @@ import sqlite3
 import json
 import logging
 import pytesseract
+import httpx
+from dotenv import load_dotenv
 
 from datetime import datetime, timezone
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, quote
 from typing import List
 
-from PIL import Image, UnidentifiedImageError
-from fastapi import FastAPI, HTTPException, UploadFile, File, Query, Header
+from PIL import (
+    Image,
+    ImageEnhance,
+    ImageFilter,
+    ImageOps,
+    UnidentifiedImageError,
+)
+from fastapi import FastAPI, HTTPException, UploadFile, File, Query, Header, Depends
 from pydantic import BaseModel, Field
 
 
@@ -32,12 +40,127 @@ logging.basicConfig(
 # ==========================================
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+PROJECT_ROOT = os.path.dirname(BASE_DIR)
+
+load_dotenv(os.path.join(PROJECT_ROOT, ".env"))
+
+SUPABASE_URL = os.getenv("VITE_SUPABASE_URL")
+SUPABASE_KEY = os.getenv("VITE_SUPABASE_PUBLISHABLE_KEY")
+
+
+def get_current_user(
+    authorization: str = Header(..., alias="Authorization")
+):
+    if not SUPABASE_URL or not SUPABASE_KEY:
+        raise HTTPException(
+            status_code=500,
+            detail="Supabase configuration is missing."
+        )
+
+    if not authorization.startswith("Bearer "):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid authentication token."
+        )
+
+    access_token = authorization.split(" ", 1)[1].strip()
+
+    if not access_token:
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication token is missing."
+        )
+
+    try:
+        response = httpx.get(
+            f"{SUPABASE_URL}/auth/v1/user",
+            headers={
+                "apikey": SUPABASE_KEY,
+                "Authorization": f"Bearer {access_token}",
+            },
+            timeout=10.0,
+        )
+
+        if response.status_code != 200:
+            raise HTTPException(
+                status_code=401,
+                detail="Your session is invalid or expired."
+            )
+
+        user = response.json()
+
+        if not user.get("id"):
+            raise HTTPException(
+                status_code=401,
+                detail="Unable to identify visitor."
+            )
+
+        return {
+            "user_id": user["id"],
+            "access_token": access_token,
+        }
+
+    except httpx.RequestError:
+        raise HTTPException(
+            status_code=503,
+            detail="Unable to verify visitor authentication."
+        )
+
+
+def supabase_request(method: str, endpoint: str, user: dict, **kwargs):
+    if not SUPABASE_URL or not SUPABASE_KEY:
+        raise HTTPException(
+            status_code=500,
+            detail="Supabase configuration is missing."
+        )
+
+    headers = {
+        "apikey": SUPABASE_KEY,
+        "Authorization": f"Bearer {user['access_token']}",
+        "Content-Type": "application/json",
+    }
+
+    extra_headers = kwargs.pop("extra_headers", {})
+    headers.update(extra_headers)
+
+    try:
+        response = httpx.request(
+            method,
+            f"{SUPABASE_URL}/rest/v1/{endpoint}",
+            headers=headers,
+            timeout=20.0,
+            **kwargs,
+        )
+
+        if response.status_code >= 400:
+            logging.error(
+                "Supabase request failed: %s %s",
+                response.status_code,
+                response.text[:500],
+            )
+
+            raise HTTPException(
+                status_code=502,
+                detail="Unable to access scan history."
+            )
+
+        return response
+
+    except httpx.RequestError:
+        logging.exception("Supabase connection failed")
+
+        raise HTTPException(
+            status_code=503,
+            detail="Unable to connect to scan history database."
+        )
+
 
 DATABASE_PATH = os.path.join(BASE_DIR, "scamlens.db")
 
 TESSDATA_DIR = os.path.join(BASE_DIR, "tessdata")
 
-pytesseract.pytesseract.tesseract_cmd = (
+pytesseract.pytesseract.tesseract_cmd = os.getenv(
+    "TESSERACT_CMD",
     r"C:\Program Files\Tesseract-OCR\tesseract.exe"
 )
 
@@ -111,67 +234,42 @@ def initialize_database():
         connection.close()
 
 
-def save_scan_history(scan_type: str, result: dict, user_id: str):
 
+def save_scan_history(scan_type: str, result: dict, user: dict):
     """
-    Save analysis information for one browser identity.
-
+    Save analysis results to Supabase.
     Original messages, URLs, uploaded images and OCR text
     are deliberately not stored.
     """
 
-    created_at = datetime.now(
-        timezone.utc
-    ).isoformat(timespec="seconds")
+    payload = {
+        "user_id": user["user_id"],
+        "scan_type": scan_type,
+        "score": result["score"],
+        "risk_level": result["risk_level"],
+        "summary": result["summary"],
+        "evidence": result.get("evidence", []),
+        "recommendations": result.get("recommendations", []),
+    }
 
-    evidence_json = json.dumps(
-        result.get("evidence", []),
-        ensure_ascii=False
+    supabase_request(
+        "POST",
+        "scan_history",
+        user,
+        params={"select": "id"},
+        json=payload,
     )
-
-    recommendations_json = json.dumps(
-        result.get("recommendations", []),
-        ensure_ascii=False
-    )
-
-    connection = get_db_connection()
-
-    try:
-        cursor = connection.execute(
-            """
-            INSERT INTO scan_history (
-                user_id,
-                scan_type,
-                score,
-                risk_level,
-                summary,
-                evidence,
-                recommendations,
-                created_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                user_id,
-                scan_type,
-                result["score"],
-                result["risk_level"],
-                result["summary"],
-                evidence_json,
-                recommendations_json,
-                created_at
-            )
-        )
-
-        connection.commit()
-
-        return cursor.lastrowid
-
-    finally:
-        connection.close()
 
 
 def format_history_record(record):
+    evidence = record.get("evidence", [])
+    recommendations = record.get("recommendations", [])
+
+    if isinstance(evidence, str):
+        evidence = json.loads(evidence)
+
+    if isinstance(recommendations, str):
+        recommendations = json.loads(recommendations)
 
     return {
         "id": record["id"],
@@ -179,10 +277,8 @@ def format_history_record(record):
         "score": record["score"],
         "risk_level": record["risk_level"],
         "summary": record["summary"],
-        "evidence": json.loads(record["evidence"]),
-        "recommendations": json.loads(
-            record["recommendations"]
-        ),
+        "evidence": evidence,
+        "recommendations": recommendations,
         "created_at": record["created_at"]
     }
 
@@ -223,14 +319,21 @@ app.add_middleware(
 @app.on_event("startup")
 def startup_event():
 
-    initialize_database()
-
-    logging.info("ScamLens database initialized.")
+    if os.getenv("VERCEL") != "1":
+        initialize_database()
+        logging.info("ScamLens local database initialized.")
+    else:
+        logging.info("Using Supabase for scan history.")
 
 
 # ==========================================
 # REQUEST AND RESPONSE MODELS
 # ==========================================
+
+class ImageScanRequest(BaseModel):
+    storage_path: str
+    filename: str
+    content_type: str
 
 class MessageRequest(BaseModel):
 
@@ -251,7 +354,7 @@ class QRTextRequest(BaseModel):
     content: str = Field(
         min_length=1,
         max_length=10000
-    )    
+    )
 
 
 class Evidence(BaseModel):
@@ -328,6 +431,7 @@ RULES = [
             r"\bact now\b",
             r"\bwithin \d+ hours?\b",
             r"\baccount will be blocked\b",
+            r"\baccount will be(?:\s+\w+){0,2}\s+blocked\b",
             r"\baccount suspended\b",
             r"\bfinal warning\b",
             r"\burgent\b",
@@ -577,11 +681,13 @@ RULES = [
             "in a way that may be used to trick users into sharing "
             "sensitive information or visiting fake websites."
         ),
-        "patterns": [
-            r"\bkyc update\b",
-            r"\bcomplete your kyc\b",
-            r"\bupdate kyc immediately\b",
-            r"\bkyc expired\b",
+"patterns": [
+    r"\bkyc update\b",
+    r"\bcomplete your kyc\b",
+    r"\bupdate your kyc\b",
+    r"\bupdate your kyc details\b",
+    r"\bkyc details\b",
+    r"\bupdate.*kyc\b",
             r"\bverify your bank account\b",
             r"\baccount reactivation\b",
             r"\bupdate your bank details\b",
@@ -1034,12 +1140,52 @@ def inspect_urls(urls: List[str], evidence: list) -> int:
 # MESSAGE ANALYSIS ENGINE
 # ==========================================
 
+
+def is_safety_awareness_message(message: str):
+    """
+    Identify clear warnings that tell users not to share
+    sensitive information.
+    """
+
+    warning_patterns = [
+        # English
+        r"\bnever share\b",
+        r"\bdo not share\b",
+        r"\bdon't share\b",
+        r"\bdont share\b",
+        r"\bnever disclose\b",
+        r"\bdo not disclose\b",
+        r"\bavoid sharing\b",
+
+        # Telugu
+        r"పంచుకోకండి",
+        r"పంచుకోవద్దు",
+        r"ఇవ్వకండి",
+        r"పంపకండి",
+
+        # Hindi
+        r"कभी साझा न करें",
+        r"साझा न करें",
+        r"शेयर न करें",
+        r"मत साझा करें",
+        r"मत शेयर करें",
+        r"न भेजें",
+        r"मत भेजें",
+    ]
+
+    return any(
+        re.search(pattern, message, re.IGNORECASE)
+        for pattern in warning_patterns
+    )
+
+
 def analyze_message_text(message: str):
 
     evidence = []
     score = 0
 
     for rule in RULES:
+
 
         matched = any(
             re.search(
@@ -1049,6 +1195,13 @@ def analyze_message_text(message: str):
             )
             for pattern in rule["patterns"]
         )
+
+        if (
+            rule["name"] == "Sensitive information request"
+            and is_safety_awareness_message(message)
+        ):
+            matched = False
+
 
         if matched:
 
@@ -1166,7 +1319,7 @@ def health():
 )
 def scan_message(
     request: MessageRequest,
-    user_id: str = Header(..., alias="X-ScamLens-User")
+    user: dict = Depends(get_current_user)
 ):
 
     message = request.message.strip()
@@ -1182,7 +1335,7 @@ def scan_message(
 
     try:
 
-        save_scan_history("message", result, user_id)
+        save_scan_history("message", result, user)
 
     except sqlite3.Error:
 
@@ -1203,7 +1356,7 @@ def scan_message(
 @app.post("/api/scan/url")
 def scan_url(
     request: URLRequest,
-    user_id: str = Header(..., alias="X-ScamLens-User"),
+    user: dict = Depends(get_current_user),
     scan_type: str = Header(default="url", alias="X-Scan-Type")
 ):
     try:
@@ -1215,7 +1368,7 @@ def scan_url(
                 detail="Invalid scan type."
             )
 
-        save_scan_history(scan_type, result, user_id)
+        save_scan_history(scan_type, result, user)
 
         return result
 
@@ -1235,7 +1388,7 @@ def scan_url(
 @app.post("/api/scan/qr-text")
 def scan_qr_text(
     request: QRTextRequest,
-    user_id: str = Header(..., alias="X-ScamLens-User")
+    user: dict = Depends(get_current_user)
 ):
     result = {
         "score": 0,
@@ -1253,7 +1406,7 @@ def scan_qr_text(
     }
 
     try:
-        save_scan_history("qr", result, user_id)
+        save_scan_history("qr", result, user)
 
     except sqlite3.Error:
         logging.exception("QR history saving failed")
@@ -1273,92 +1426,197 @@ def scan_qr_text(
 # OCR HELPER
 # ==========================================
 
+
+
 def perform_ocr(image):
-
     """
-    Perform multilingual OCR.
-
-    First try all configured languages together.
-    If that fails, try each language separately.
+    Multilingual OCR with preprocessing, language-aware scoring,
+    and improved text selection.
     """
 
     if not os.path.isfile(
         pytesseract.pytesseract.tesseract_cmd
     ):
-
-        raise RuntimeError(
-            "Tesseract executable was not found."
-        )
+        raise RuntimeError("Tesseract executable was not found.")
 
     if not os.path.isdir(TESSDATA_DIR):
-
         raise RuntimeError(
             f"Tessdata directory not found: {TESSDATA_DIR}"
         )
 
-    required_languages = ["eng", "tel", "hin"]
-
-    for language in required_languages:
-
+    for language in ["eng", "tel", "hin"]:
         language_file = os.path.join(
             TESSDATA_DIR,
             f"{language}.traineddata"
         )
 
         if not os.path.isfile(language_file):
-
             raise RuntimeError(
                 f"Missing OCR language file: {language_file}"
             )
 
-    config = f'--tessdata-dir {TESSDATA_DIR} --psm 6'
+    # Prepare the image.
+    processed = ImageOps.grayscale(image)
 
-    try:
+    width, height = processed.size
 
-        return pytesseract.image_to_string(
-            image,
-            lang=OCR_LANGUAGES,
-            config=config,
-            timeout=60
-        ).strip()
-
-    except pytesseract.TesseractError:
-
-        logging.exception(
-            "Combined multilingual OCR failed. Trying individual languages."
+    if width < 1800:
+        scale = min(3, 1800 / max(width, 1))
+        processed = processed.resize(
+            (int(width * scale), int(height * scale)),
+            Image.Resampling.LANCZOS
         )
 
-        language_results = []
+    processed = ImageOps.autocontrast(processed)
+    processed = ImageEnhance.Contrast(processed).enhance(1.5)
+    processed = ImageEnhance.Sharpness(processed).enhance(1.5)
 
-        for language in required_languages:
+    thresholded = processed.point(
+        lambda pixel: 255 if pixel > 170 else 0
+    )
 
-            try:
+    image_versions = [
+        processed,
+        thresholded,
+        ImageOps.autocontrast(ImageOps.grayscale(image)).resize(
+            processed.size,
+            Image.Resampling.LANCZOS
+        )
+    ]
 
-                text = pytesseract.image_to_string(
-                    image,
-                    lang=language,
-                    config=config,
-                    timeout=60
+    language_options = [
+        "eng",
+        "tel",
+        "hin",
+        "eng+tel+hin"
+    ]
+
+    best_text = ""
+    best_score = -1
+
+    for candidate_image in image_versions:
+        for language in language_options:
+            for page_mode in [6, 11]:
+
+                config = (
+                    f'--tessdata-dir {TESSDATA_DIR} '
+                    f'--oem 1 --psm {page_mode}'
                 )
 
-                if text.strip():
+                try:
+                    data = pytesseract.image_to_data(
+                        candidate_image,
+                        lang=language,
+                        config=config,
+                        output_type=pytesseract.Output.DICT,
+                        timeout=60
+                    )
 
-                    language_results.append(text.strip())
+                    lines = {}
+                    confidences = []
+                    words = []
 
-            except Exception:
+                    for i, word in enumerate(data["text"]):
+                        word = word.strip()
 
-                logging.exception(
-                    "OCR failed for language: %s",
-                    language
-                )
+                        try:
+                            confidence = float(data["conf"][i])
+                        except (TypeError, ValueError):
+                            continue
 
-        if language_results:
+                        if not word or confidence < 0:
+                            continue
 
-            return "\n".join(language_results)
+                        line_key = (
+                            data["block_num"][i],
+                            data["par_num"][i],
+                            data["line_num"][i]
+                        )
 
+                        lines.setdefault(line_key, []).append(word)
+                        words.append(word)
+                        confidences.append(confidence)
+
+                    if not words:
+                        continue
+
+                    text = "\n".join(
+                        " ".join(line_words)
+                        for line_words in lines.values()
+                    ).strip()
+
+                    if not text:
+                        continue
+
+                    # Measure recognized language script.
+                    letters = [
+                        char for char in text
+                        if char.isalpha()
+                    ]
+
+                    if not letters:
+                        continue
+
+                    latin = sum(
+                        "\u0041" <= char <= "\u007a"
+                        for char in letters
+                    )
+
+                    telugu = sum(
+                        "\u0c00" <= char <= "\u0c7f"
+                        for char in letters
+                    )
+
+                    devanagari = sum(
+                        "\u0900" <= char <= "\u097f"
+                        for char in letters
+                    )
+
+                    total_letters = len(letters)
+
+                    if language == "eng":
+                        script_ratio = latin / total_letters
+                    elif language == "tel":
+                        script_ratio = telugu / total_letters
+                    elif language == "hin":
+                        script_ratio = devanagari / total_letters
+                    else:
+                        script_ratio = (
+                            latin + telugu + devanagari
+                        ) / total_letters
+
+                    average_confidence = (
+                        sum(confidences) / len(confidences)
+                    )
+
+                    # Reward confidence and language consistency.
+                    score = (
+                        average_confidence * 0.7
+                        + script_ratio * 40
+                        + min(len(words), 30) * 0.3
+                    )
+
+                    if score > best_score:
+                        best_score = score
+                        best_text = text
+
+                except Exception:
+                    logging.exception(
+                        "OCR attempt failed for language %s",
+                        language
+                    )
+
+    if not best_text.strip():
         raise RuntimeError(
-            "OCR failed for English, Telugu and Hindi individually."
+            "Unable to extract readable text from this image."
         )
+
+    logging.info(
+        "OCR completed. Selected result with score %.2f",
+        best_score
+    )
+
+    return best_text
 
 
 # ==========================================
@@ -1367,43 +1625,105 @@ def perform_ocr(image):
 
 @app.post("/api/scan/image")
 async def scan_image(
-    file: UploadFile = File(...),
-    user_id: str = Header(..., alias="X-ScamLens-User")
+    request: ImageScanRequest,
+    user: dict = Depends(get_current_user)
 ):
-    if (
-        not file.content_type
-        or not file.content_type.startswith("image/")
-    ):
-
+        # Validate the requested image details.
+    if not request.content_type.startswith("image/"):
         raise HTTPException(
             status_code=400,
             detail="Please upload a valid image file."
         )
 
-    image_data = await file.read()
+    # Ensure the storage path belongs to the current visitor.
+    path_parts = request.storage_path.split("/")
+
+    if (
+        len(path_parts) != 2
+        or path_parts[0] != user["user_id"]
+        or not path_parts[1]
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="You cannot access this image."
+        )
+
+    # Download the image directly from private Supabase Storage.
+    storage_url = (
+        f"{SUPABASE_URL.rstrip('/')}"
+        f"/storage/v1/object/scan-temp/"
+        f"{quote(request.storage_path, safe='/')}"
+    )
+
+    storage_headers = {
+        "apikey": SUPABASE_KEY,
+        "Authorization": f"Bearer {user['access_token']}",
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            try:
+                storage_response = await client.get(
+                    storage_url,
+                    headers=storage_headers,
+                )
+
+                if storage_response.status_code != 200:
+                    logging.error(
+                        "Supabase image download failed: HTTP %s",
+                        storage_response.status_code,
+                    )
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Unable to retrieve the uploaded image."
+                    )
+
+                image_data = storage_response.content
+
+            finally:
+                # Delete the temporary image after downloading it.
+                try:
+                    delete_response = await client.delete(
+                        storage_url,
+                        headers=storage_headers,
+                    )
+
+                    if delete_response.status_code not in (200, 204):
+                        logging.error(
+                            "Temporary image deletion failed: HTTP %s",
+                            delete_response.status_code,
+                        )
+
+                except Exception:
+                    logging.exception(
+                        "Temporary image cleanup failed"
+                    )
+
+    except HTTPException:
+        raise
+
+    except Exception:
+        logging.exception("Supabase image download failed")
+        raise HTTPException(
+            status_code=502,
+            detail="Unable to retrieve the uploaded image."
+        )
 
     if len(image_data) > MAX_IMAGE_SIZE:
-
         raise HTTPException(
             status_code=413,
             detail="Image size must not exceed 8 MB."
         )
 
     if not image_data:
-
         raise HTTPException(
             status_code=400,
             detail="The uploaded image is empty."
         )
 
-    # Validate image
-
+    # Validate image.
     try:
-
-        image = Image.open(
-            io.BytesIO(image_data)
-        )
-
+        image = Image.open(io.BytesIO(image_data))
         image.verify()
 
         image = Image.open(
@@ -1411,16 +1731,13 @@ async def scan_image(
         ).convert("RGB")
 
     except UnidentifiedImageError:
-
         raise HTTPException(
             status_code=400,
             detail="The uploaded file is not a valid image."
         )
 
     except Exception:
-
         logging.exception("Image validation failed")
-
         raise HTTPException(
             status_code=400,
             detail="Unable to read this image."
@@ -1474,7 +1791,7 @@ async def scan_image(
 
     try:
 
-        save_scan_history("image", analysis, user_id)
+        save_scan_history("image", analysis, user)
 
     except sqlite3.Error:
 
@@ -1490,7 +1807,7 @@ async def scan_image(
 
     return {
         "success": True,
-        "filename": file.filename,
+        "filename": request.filename,
         "extracted_text": extracted_text,
         "analysis": analysis
     }
@@ -1502,151 +1819,96 @@ async def scan_image(
 
 @app.get("/api/history")
 def get_scan_history(
-    user_id: str = Header(..., alias="X-ScamLens-User"),
+    user: dict = Depends(get_current_user),
     limit: int = Query(default=50, ge=1, le=100),
     offset: int = Query(default=0, ge=0)
 ):
-    connection = get_db_connection()
-
-    try:
-        total = connection.execute(
-            """
-            SELECT COUNT(*)
-            FROM scan_history
-            WHERE user_id = ?
-            """,
-            (user_id,)
-        ).fetchone()[0]
-
-        records = connection.execute(
-            """
-            SELECT *
-            FROM scan_history
-            WHERE user_id = ?
-            ORDER BY id DESC
-            LIMIT ? OFFSET ?
-            """,
-            (user_id, limit, offset)
-        ).fetchall()
-
-        return {
-            "success": True,
-            "total": total,
-            "limit": limit,
-            "offset": offset,
-            "items": [
-                format_history_record(record)
-                for record in records
-            ]
+    response = supabase_request(
+        "GET",
+        "scan_history",
+        user,
+        params={
+            "select": "*",
+            "order": "id.desc"
+        },
+        extra_headers={
+            "Prefer": "count=exact",
+            "Range": f"{offset}-{offset + limit - 1}"
         }
+    )
 
-    except sqlite3.Error:
-        logging.exception("History retrieval failed")
+    records = response.json()
+    content_range = response.headers.get("content-range", "*/0")
+    total_text = content_range.rsplit("/", 1)[-1]
+    total = int(total_text) if total_text != "*" else len(records)
 
-        raise HTTPException(
-            status_code=500,
-            detail="Unable to retrieve scan history."
-        )
+    return {
+        "success": True,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "items": [format_history_record(record) for record in records]
+    }
 
-    finally:
-        connection.close()
-
-
-# ==========================================
-# INDIVIDUAL SCAN HISTORY DETAILS
-# ==========================================
 
 @app.get("/api/history/{scan_id}")
 def get_scan_history_details(
     scan_id: int,
-    user_id: str = Header(..., alias="X-ScamLens-User")
+    user: dict = Depends(get_current_user)
 ):
-
-    connection = get_db_connection()
-
-    try:
-
-        record = connection.execute(
-            """
-            SELECT *
-            FROM scan_history
-            WHERE id = ? AND user_id = ?
-            """,
-            (scan_id, user_id)
-        ).fetchone()
-
-        if record is None:
-
-            raise HTTPException(
-                status_code=404,
-                detail="Scan history record not found."
-            )
-
-        return {
-            "success": True,
-            "item": format_history_record(record)
+    response = supabase_request(
+        "GET",
+        "scan_history",
+        user,
+        params={
+            "select": "*",
+            "id": f"eq.{scan_id}",
+            "limit": 1
         }
+    )
 
-    except sqlite3.Error:
+    records = response.json()
 
-        logging.exception("History detail retrieval failed")
-
+    if not records:
         raise HTTPException(
-            status_code=500,
-            detail="Unable to retrieve scan details."
+            status_code=404,
+            detail="Scan history record not found."
         )
 
-    finally:
+    return {
+        "success": True,
+        "item": format_history_record(records[0])
+    }
 
-        connection.close()
-
-
-# ==========================================
-# DELETE INDIVIDUAL HISTORY RECORD
-# ==========================================
 
 @app.delete("/api/history/{scan_id}")
 def delete_scan_history(
     scan_id: int,
-    user_id: str = Header(..., alias="X-ScamLens-User")
+    user: dict = Depends(get_current_user)
 ):
-
-    connection = get_db_connection()
-
-    try:
-
-        cursor = connection.execute(
-            """
-            DELETE FROM scan_history
-            WHERE id = ? AND user_id = ?
-            """,
-            (scan_id, user_id)
-        )
-
-        connection.commit()
-
-        if cursor.rowcount == 0:
-
-            raise HTTPException(
-                status_code=404,
-                detail="Scan history record not found."
-            )
-
-        return {
-            "success": True,
-            "message": "Scan history record deleted successfully.",
-            "deleted_id": scan_id
+    response = supabase_request(
+        "DELETE",
+        "scan_history",
+        user,
+        params={
+            "id": f"eq.{scan_id}",
+            "select": "id"
+        },
+        extra_headers={
+            "Prefer": "return=representation"
         }
+    )
 
-    except sqlite3.Error:
+    deleted_records = response.json()
 
-        logging.exception("History deletion failed")
-
+    if not deleted_records:
         raise HTTPException(
-            status_code=500,
-            detail="Unable to delete scan history record."
+            status_code=404,
+            detail="Scan history record not found."
         )
 
-    finally:
-
-        connection.close()
+    return {
+        "success": True,
+        "message": "Scan history deleted successfully.",
+        "deleted_id": scan_id
+    }

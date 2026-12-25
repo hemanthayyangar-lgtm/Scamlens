@@ -46,3 +46,5 @@ scan-history-backup.json
 
 # Additional Python environment
 .venv-1/
+.vercel
+.env*

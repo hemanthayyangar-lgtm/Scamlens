@@ -1,3 +1,6 @@
+import { supabase } from "./lib/supabase";
+import { uploadTemporaryImage } from "./lib/storageUpload";
+import { getOrCreateAnonymousUser } from "./lib/anonymousAuth";
 import { useState, useRef, useEffect } from "react";
 import jsQR from "jsqr";
 import axios from "axios";
@@ -30,51 +33,9 @@ import {
 import "./App.css";
 
 // Backend configuration
-const API_URL = import.meta.env.VITE_API_URL || "http://127.0.0.1:8001";
+const API_URL = import.meta.env.VITE_API_URL ?? "";
 
 const MAX_IMAGE_SIZE = 8 * 1024 * 1024;
-
-const HISTORY_STORAGE_KEY = "scamlens_scan_history";
-const USER_ID_STORAGE_KEY = "scamlens_browser_user_id";
-
-// Give each browser a stable anonymous identity.
-function getOrCreateUserId() {
-  let userId = localStorage.getItem(USER_ID_STORAGE_KEY);
-
-  if (!userId) {
-    userId = globalThis.crypto?.randomUUID
-      ? globalThis.crypto.randomUUID()
-      : `browser-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-
-    localStorage.setItem(USER_ID_STORAGE_KEY, userId);
-  }
-
-  return userId;
-}
-
-// Save history separately for each browser identity.
-function saveLocalHistory(userId, items) {
-  try {
-    localStorage.setItem(
-      `${HISTORY_STORAGE_KEY}_${userId}`,
-      JSON.stringify(items),
-    );
-  } catch (error) {
-    console.error("Unable to save local history:", error);
-  }
-}
-
-// Read history for the current browser identity.
-function getLocalHistory(userId) {
-  try {
-    const saved = localStorage.getItem(`${HISTORY_STORAGE_KEY}_${userId}`);
-
-    return saved ? JSON.parse(saved) : [];
-  } catch (error) {
-    console.error("Unable to read local history:", error);
-    return [];
-  }
-}
 
 const navigation = [
   { name: "Dashboard", icon: LayoutDashboard },
@@ -216,11 +177,62 @@ function getErrorMessage(error, fallback) {
 }
 
 function App() {
-  const [userId] = useState(() => getOrCreateUserId());
+  // Supabase visitor authentication
+  const [authToken, setAuthToken] = useState(null);
+  const [authUserId, setAuthUserId] = useState(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [authError, setAuthError] = useState("");
 
-  const userHeaders = {
-    "X-ScamLens-User": userId,
-  };
+  useEffect(() => {
+    let active = true;
+
+    const initializeAuth = async () => {
+      try {
+        await getOrCreateAnonymousUser();
+
+        const {
+          data: { session },
+          error,
+        } = await supabase.auth.getSession();
+
+        if (error) throw error;
+        if (!session) {
+          throw new Error("Unable to establish a visitor session.");
+        }
+
+        if (active) {
+          setAuthToken(session.access_token);
+          setAuthUserId(session.user.id);
+          setAuthReady(true);
+        }
+      } catch (error) {
+        console.error("Supabase authentication failed:", error);
+
+        if (active) {
+          setAuthError("Unable to establish a secure visitor session.");
+          setAuthReady(true);
+        }
+      }
+    };
+
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((_event, session) => {
+      if (active) {
+        setAuthToken(session?.access_token ?? null);
+        setAuthUserId(session?.user?.id ?? null);
+      }
+    });
+
+    initializeAuth();
+
+    return () => {
+      active = false;
+      subscription.unsubscribe();
+    };
+  }, []);
+
+  const userHeaders = authToken ? { Authorization: `Bearer ${authToken}` } : {};
 
   const [activePage, setActivePage] = useState("Dashboard");
   const [message, setMessage] = useState("");
@@ -241,7 +253,6 @@ function App() {
   const [qrError, setQrError] = useState("");
 
   // Scan history states
-  // Scan history states
   const [historyItems, setHistoryItems] = useState([]);
   const [historyTotal, setHistoryTotal] = useState(0);
   const [historyLoading, setHistoryLoading] = useState(false);
@@ -249,7 +260,6 @@ function App() {
   const [expandedHistoryId, setExpandedHistoryId] = useState(null);
   const [deletingHistoryId, setDeletingHistoryId] = useState(null);
   const [historyRefreshKey, setHistoryRefreshKey] = useState(0);
-  const [historySource, setHistorySource] = useState("local");
 
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
@@ -295,6 +305,13 @@ function App() {
 
   // Analyze decoded QR content.
   const processDecodedQr = async (content) => {
+    if (!authReady || !authToken) {
+      setQrError(
+        authError || "Connecting securely. Please try again in a moment.",
+      );
+      return;
+    }
+
     const qrContent = content.trim();
 
     if (!qrContent) {
@@ -563,9 +580,11 @@ function App() {
     };
   }, [cameraActive]);
 
-  // Load scan history from backend, with offline fallback.
+  // Load scan history from Supabase-backed API.
   useEffect(() => {
-    if (activePage !== "Scan History") return undefined;
+    if (activePage !== "Scan History" || !authReady || !authToken) {
+      return undefined;
+    }
 
     let cancelled = false;
 
@@ -587,23 +606,14 @@ function App() {
 
         setHistoryItems(items);
         setHistoryTotal(Number(response.data.total) || 0);
-        setHistorySource("backend");
-
-        saveLocalHistory(userId, items);
       } catch (error) {
         console.error("Backend history unavailable:", error);
 
         if (!cancelled) {
-          const localItems = getLocalHistory(userId);
-
-          setHistoryItems(localItems);
-          setHistoryTotal(localItems.length);
-          setHistorySource("local");
-
+          setHistoryItems([]);
+          setHistoryTotal(0);
           setHistoryError(
-            localItems.length > 0
-              ? "Backend offline. Showing locally saved scan history."
-              : "Backend offline and no locally saved scan history is available for this browser.",
+            getErrorMessage(error, "Unable to load your scan history."),
           );
         }
       } finally {
@@ -616,10 +626,9 @@ function App() {
     return () => {
       cancelled = true;
     };
-  }, [activePage, historyRefreshKey, userId]);
+  }, [activePage, historyRefreshKey, authReady, authToken]);
 
   // Delete history record.
-  // Delete history record (online and offline).
   const handleDeleteHistory = async (scanId) => {
     const confirmed = window.confirm(
       "Are you sure you want to delete this scan record?",
@@ -627,23 +636,23 @@ function App() {
 
     if (!confirmed) return;
 
+    if (!authToken) {
+      setHistoryError("Your secure session is not ready. Please try again.");
+      return;
+    }
+
     try {
       setDeletingHistoryId(scanId);
       setHistoryError("");
 
-      if (historySource === "backend") {
-        await axios.delete(`${API_URL}/api/history/${scanId}`, {
-          headers: userHeaders,
-        });
-      }
+      await axios.delete(`${API_URL}/api/history/${scanId}`, {
+        headers: userHeaders,
+      });
 
       const updatedItems = historyItems.filter((item) => item.id !== scanId);
 
       setHistoryItems(updatedItems);
-      setHistoryTotal(updatedItems.length);
-
-      // Keep browser history updated.
-      saveLocalHistory(userId, updatedItems);
+      setHistoryTotal((total) => Math.max(0, total - 1));
 
       if (expandedHistoryId === scanId) {
         setExpandedHistoryId(null);
@@ -683,6 +692,13 @@ function App() {
   // Message, URL and image analysis.
   const handleAnalyze = async (event) => {
     event.preventDefault();
+
+    if (!authReady || !authToken) {
+      setNotice(
+        authError || "Connecting securely. Please try again in a moment.",
+      );
+      return;
+    }
 
     setNotice("");
     setAnalysisResult(null);
@@ -735,7 +751,6 @@ function App() {
       const normalized = normalizeUrl(url);
 
       try {
-        // Validate URL format before sending it.
         const parsed = new URL(normalized);
 
         if (!["http:", "https:"].includes(parsed.protocol)) {
@@ -789,15 +804,33 @@ function App() {
         return;
       }
 
+      if (!authReady || !authToken || !authUserId) {
+        setNotice(
+          "Your secure visitor session is not ready. Please try again.",
+        );
+        return;
+      }
+
+      let objectPath = null;
+
       try {
         setLoading(true);
 
-        const formData = new FormData();
-        formData.append("file", selectedFile);
+        // Upload the image directly to private Supabase Storage.
+        objectPath = await uploadTemporaryImage(
+          selectedFile,
+          authUserId,
+          authToken,
+        );
 
+        // Send only the storage reference to the backend.
         const response = await axios.post(
           `${API_URL}/api/scan/image`,
-          formData,
+          {
+            storage_path: objectPath,
+            filename: selectedFile.name,
+            content_type: selectedFile.type,
+          },
           {
             headers: userHeaders,
           },
@@ -821,6 +854,25 @@ function App() {
           ),
         );
       } finally {
+        // Always attempt to remove the temporary image.
+        if (objectPath) {
+          try {
+            const { error: cleanupError } = await supabase.storage
+              .from("scan-temp")
+              .remove([objectPath]);
+
+            if (cleanupError) {
+              console.warn("Temporary image cleanup failed:", cleanupError);
+            }
+          } catch (cleanupError) {
+            console.error(
+              "Unexpected temporary image cleanup error:",
+              cleanupError,
+            );
+          }
+        }
+
+        // Always stop the loading state.
         setLoading(false);
       }
     }
@@ -1078,8 +1130,8 @@ function App() {
         <div>
           <strong>Development status</strong>
           <p>
-            Dashboard and scanners are available. Scan history is connected to
-            the local database.
+            Dashboard and scanners are available. Scan history is securely
+            stored in the cloud.
           </p>
         </div>
       </div>

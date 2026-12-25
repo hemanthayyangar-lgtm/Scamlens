@@ -1,0 +1,17 @@
+.git/
+.venv/
+.venv-1/
+.venv-2/
+node_modules/
+dist/
+vite-project/
+.vscode/
+__pycache__/
+*.py[cod]
+*.db
+*.sqlite
+*.sqlite3
+.env
+.env.*
+!.env.example
+scan-history-backup.json
